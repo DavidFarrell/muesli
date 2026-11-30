@@ -363,6 +363,7 @@ final class CaptureEngine: NSObject {
                 let output = SCRecordingOutput(configuration: configuration, delegate: recordingDelegate)
                 try stream.addRecordingOutput(output)
                 recordingOutput = output
+                recordingDelegate.retainUntilTerminal([output, stream])
             }
             let startRequest = CaptureOperationOwner.Request(onFailure: { error in
                 reportProblem(.unknown(generation: currentGeneration, message: "System audio start failed: \(error.localizedDescription)"))

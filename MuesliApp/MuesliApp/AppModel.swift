@@ -2794,7 +2794,10 @@ final class AppModel: ObservableObject {
         await micAudioForwarder.stop()
         await micAudioForwarder.endMeeting()
         let sourceResult = await sourceRecorder?.finish()
-        let artifactResult = await stoppingArtifacts?.finish(timeoutSeconds: 5)
+        // Request closure now, but collect it only after the backend drain:
+        // a long video's SDK finalisation then overlaps transcript
+        // finalisation instead of racing a fixed deadline on its own.
+        stoppingArtifacts?.requestFinish()
         sourceRecorder = nil
         sourceTimeline = nil
         micStartTime = nil
@@ -2879,7 +2882,7 @@ final class AppModel: ObservableObject {
                 timestampOffsetSnapshot: stoppingTimestampOffset,
                 writer: stoppingWriter,
                 sourceManifest: sourceResult,
-                artifactResult: artifactResult,
+                artifacts: stoppingArtifacts,
                 inferenceFailed: stoppingInferenceFailed,
                 access: stoppingAccess
             )
@@ -2899,7 +2902,7 @@ final class AppModel: ObservableObject {
         timestampOffsetSnapshot: Double,
         writer: FramedWriter? = nil,
         sourceManifest: LocalAudioRecorder.Manifest? = nil,
-        artifactResult: SessionArtifactFinishResult? = nil,
+        artifacts: SessionArtifactStore? = nil,
         inferenceFailed: Bool = false,
         access: MeetingFileAccess? = nil
     ) async {
@@ -2985,6 +2988,10 @@ final class AppModel: ObservableObject {
 
         let journalStatus = journalDrain?.status
         let incomplete = inferenceFailed || exitStatus != 0 || !journalComplete
+        // Closure was requested at Stop; the backend drain above has already
+        // given a long video its finalisation time. This bound is only the
+        // remaining wait before saving what has been observed so far.
+        let artifactResult = await artifacts?.finish(timeoutSeconds: 5)
         let saveID = meetingSavePublication.begin(folder: session.folderURL)
         do {
             let operation = try TranscriptPersistenceStore.shared.startAfterCurrent(in: session.folderURL,
@@ -2999,6 +3006,11 @@ final class AppModel: ObservableObject {
                     artifactResult: artifactResult, incomplete: incomplete,
                     acceptedSpeakerNames: acceptedSpeakerNames)
             }
+            // Only after the stop-time save is admitted, so the late save is
+            // always ordered behind the timed-out snapshot it replaces.
+            if case .timedOut = artifactResult, let artifacts {
+                scheduleLateArtifactReconciliation(artifacts, folder: session.folderURL, access: access)
+            }
             switch await operation.wait(timeoutSeconds: 5) {
             case .completed, .failed: break // Actual completion publishes the observed result.
             case .timedOut, .cancelled:
@@ -3007,6 +3019,65 @@ final class AppModel: ObservableObject {
             }
         } catch {
             publishMeetingSave(.failure(.operationFailed(error.localizedDescription)), folder: session.folderURL, id: saveID)
+        }
+    }
+
+    /// A deadline never retires the artifact owner. When a timed-out owner
+    /// later closes, save that observed closure so a video that merely took
+    /// longer than the deadline does not leave the meeting degraded. The
+    /// save is admitted behind the stop-time save on the same folder queue.
+    private func scheduleLateArtifactReconciliation(_ store: SessionArtifactStore, folder: URL,
+                                                    access: MeetingFileAccess?) {
+        // The store releases its own Quit token just before it reports
+        // closure. This bridge spans that gap until the save is admitted.
+        guard let bridge = try? ShutdownWorkRegistry.shared.begin("Recording a late video completion") else { return }
+        store.observeClosed { [weak self] in
+            let result = SessionArtifactFinishResult.completed(store.status())
+            Task.detached { [weak self] in
+                defer { bridge.finish() }
+                // The folder queue keeps one pending intent; an edit can hold
+                // it briefly. Retry admission rather than drop the closure.
+                for attempt in 1...120 {
+                    do {
+                        _ = try TranscriptPersistenceStore.shared.startAfterCurrent(in: folder,
+                            onCompletion: { [weak self] outcome in
+                                Task { @MainActor [weak self] in self?.publishLateArtifactSave(outcome, folder: folder) }
+                            }) { context -> MeetingMetadata? in
+                            defer { withExtendedLifetime(access) {} }
+                            let prior = try context.readMetadata()
+                            let problems = OrphanedMeetingRecovery.finalizationSourceProblems(folderURL: context.folder, metadata: prior)
+                            guard let metadata = prior.reconcilingLateArtifactClosure(result, sourceProblems: problems) else { return nil }
+                            let encoder = JSONEncoder()
+                            encoder.dateEncodingStrategy = .iso8601
+                            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+                            try context.commit(files: ["meeting.json": encoder.encode(metadata)])
+                            return metadata
+                        }
+                        return
+                    } catch TranscriptPersistenceStore.Failure.busy where attempt < 120 {
+                        try? await Task.sleep(for: .seconds(1))
+                    } catch {
+                        let message = error.localizedDescription
+                        await MainActor.run { [weak self] in
+                            self?.publishLateArtifactSave(.failure(.operationFailed(message)), folder: folder)
+                        }
+                        return
+                    }
+                }
+            }
+        }
+    }
+
+    private func publishLateArtifactSave(_ result: Result<MeetingMetadata?, TranscriptPersistenceStore.Failure>, folder: URL) {
+        switch result {
+        case .success(let metadata):
+            AudioLog.event("artifacts.late-closure-saved", ["status": metadata?.status.rawValue ?? "unchanged"])
+            guard metadata != nil else { return }
+            meetingCatalog.invalidate()
+            loadMeetingHistory()
+        case .failure(let error):
+            AudioLog.error("artifacts.late-closure-save-failed", ["error": error.localizedDescription])
+            meetingSaveNotices[folder.path] = "The screen video finished after Stop, but saving that result failed: \(error.localizedDescription) The meeting stays marked degraded; its files are preserved."
         }
     }
 

@@ -38,6 +38,7 @@ nonisolated final class RecordingDelegate: NSObject, SCRecordingOutputDelegate, 
     private var fileSize: Int64?
     private var failure: String?
     private var observer: (@Sendable (RecordingArtifactSnapshot) -> Void)?
+    private var nativeOwners: [AnyObject] = []
 
     init(url: URL) {
         self.url = url
@@ -87,6 +88,19 @@ nonisolated final class RecordingDelegate: NSObject, SCRecordingOutputDelegate, 
         }
     }
 
+    /// The SDK finalises the container after stopCapture returns, and for a
+    /// long recording that can outlast the capture engine's own references.
+    /// Keep the recording output and its stream alive until the terminal
+    /// callback, so releasing them can never cancel or orphan that callback.
+    func retainUntilTerminal(_ owners: [AnyObject]) {
+        lock.withLock {
+            guard status != .finished && status != .failed else { return }
+            nativeOwners.append(contentsOf: owners)
+        }
+    }
+
+    var retainedNativeOwnerCount: Int { lock.withLock { nativeOwners.count } }
+
     /// One artifact owner receives the terminal event even if it subscribes
     /// after the SDK callback. Delivery is outside the state lock.
     func observeCompletion(_ callback: @escaping @Sendable (RecordingArtifactSnapshot) -> Void) {
@@ -100,9 +114,15 @@ nonisolated final class RecordingDelegate: NSObject, SCRecordingOutputDelegate, 
     }
 
     private func publishCompletion() {
-        let callback = lock.withLock { let value = observer; observer = nil; return value }
+        let (callback, owners) = lock.withLock {
+            let value = (observer, nativeOwners)
+            observer = nil; nativeOwners = []
+            return value
+        }
         completion.markCompleted()
         callback?(snapshot())
+        // Released only after delivery, outside the lock.
+        withExtendedLifetime(owners) {}
     }
 
     @concurrent func waitForCompletion(timeoutSeconds: Double) async -> RecordingArtifactWaitResult {

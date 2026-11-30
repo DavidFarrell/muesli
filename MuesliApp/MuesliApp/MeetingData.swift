@@ -30,6 +30,9 @@ nonisolated struct MeetingSessionMetadata: Codable, Hashable, Sendable {
     var artifactsFolder: String? = nil
     var artifactFinalization: MeetingArtifactFinalization? = nil
     var finalizationStatus: String? = nil
+    /// The stop-time verdict on everything except screenshots/video. Only
+    /// when this is "completed" can a late artifact closure clear degraded.
+    var nonArtifactFinalizationStatus: String? = nil
     var buildIdentity: BuildIdentity? = nil
     var sourceSessionID: String? = nil
     var observedRuntimeIdentity: ObservedRuntimeIdentity? = nil
@@ -45,16 +48,21 @@ nonisolated struct MeetingSessionMetadata: Codable, Hashable, Sendable {
         case artifactsFolder = "artifacts_folder"
         case artifactFinalization = "artifact_finalization"
         case finalizationStatus = "finalization_status"
+        case nonArtifactFinalizationStatus = "non_artifact_finalization_status"
         case buildIdentity = "build_identity"
         case sourceSessionID = "source_session_id"
         case observedRuntimeIdentity = "observed_runtime_identity"
     }
 }
 
-/// A caller's observed finish outcome is retained even if the original SDK
-/// owner later updates its asset ledger after a deadline.
+/// The artifact owner's closure as last observed. A stop-time deadline can
+/// expire while the SDK is still finalising a long video; the original owner
+/// stays alive, and when it actually closes that observed closure replaces
+/// the deadline snapshot. `deadlineOutcome` keeps the stop-time outcome
+/// ("timed_out") as an audit record whenever closure was observed late.
 nonisolated struct MeetingArtifactFinalization: Codable, Hashable, Sendable {
-    let outcome: String
+    var outcome: String
+    var deadlineOutcome: String? = nil
     let sourceSessionID: String
     let pendingVideos: Int
     let finishedVideos: Int
@@ -87,6 +95,7 @@ nonisolated struct MeetingArtifactFinalization: Codable, Hashable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case outcome, error, closed
+        case deadlineOutcome = "deadline_outcome"
         case sourceSessionID = "source_session_id"
         case pendingVideos = "pending_videos"
         case finishedVideos = "finished_videos"
@@ -144,13 +153,15 @@ nonisolated struct MeetingMetadata: Codable, Sendable {
         metadata.durationSeconds = durationSeconds
         metadata.lastTimestamp = lastTimestamp
         metadata.segmentCount = segmentCount
-        let currentComplete = !incomplete && !artifactsIncomplete
+        let nonArtifactComplete = !incomplete
             && sourceManifest?.completed == true && sourceManifest?.problem_count == 0
             && sourceManifest?.streams.values.allSatisfy { $0.dropped_frames == 0 } == true
+        let currentComplete = nonArtifactComplete && !artifactsIncomplete
         if let lastIndex = metadata.sessions.indices.last {
             var lastSession = metadata.sessions[lastIndex]
             lastSession.artifactFinalization = artifacts
             lastSession.finalizationStatus = currentComplete ? "completed" : "degraded"
+            lastSession.nonArtifactFinalizationStatus = nonArtifactComplete ? "completed" : "degraded"
             if lastSession.endedAt == nil {
                 lastSession.endedAt = now
             }
@@ -158,20 +169,66 @@ nonisolated struct MeetingMetadata: Codable, Sendable {
                 lastSession.timelineOffsetSeconds = Double(sourceManifest.timeline_offset_us) / 1_000_000
                 lastSession.durationSeconds = Double(sourceManifest.streams.values.map { $0.committed_bytes }.max() ?? 0) / 32_000
             }
-            if let mediaEnd = artifacts?.mediaEndSeconds, let offset = lastSession.timelineOffsetSeconds {
-                lastSession.durationSeconds = max(lastSession.durationSeconds ?? 0, mediaEnd - offset)
-            }
-            if let captureEnd = artifacts?.captureEndSeconds, let offset = lastSession.timelineOffsetSeconds {
-                lastSession.durationSeconds = max(lastSession.durationSeconds ?? 0, captureEnd - offset)
-            }
+            Self.extend(&lastSession, to: artifacts)
             metadata.sessions[lastIndex] = lastSession
         }
-        let allSessionsComplete = !metadata.sessions.isEmpty && metadata.sessions.allSatisfy {
+        metadata.status = metadata.closedStatus(sourceProblems: sourceProblems)
+        return metadata
+    }
+
+    /// Applies an artifact owner's closure that was observed after its
+    /// stop-time deadline expired. Returns nil when there is nothing to
+    /// reconcile: no session for that source, or its saved outcome was not a
+    /// timeout. The session is found by source identity, never by position,
+    /// because Resume may have appended later sessions in the meantime.
+    func reconcilingLateArtifactClosure(_ result: SessionArtifactFinishResult,
+                                        sourceProblems: [String] = [], now: Date = Date()) -> MeetingMetadata? {
+        guard case .completed(let status) = result, status.closed else { return nil }
+        let sourceID = status.sourceSessionID
+        guard let index = sessions.firstIndex(where: {
+            $0.sourceSessionID == sourceID && $0.artifactsFolder != nil
+                && $0.artifactFinalization?.sourceSessionID == sourceID
+                && $0.artifactFinalization?.outcome == "timed_out"
+        }) else { return nil }
+        var metadata = self
+        var session = metadata.sessions[index]
+        var artifacts = MeetingArtifactFinalization(result)
+        artifacts.deadlineOutcome = session.artifactFinalization?.outcome
+        session.artifactFinalization = artifacts
+        // Sessions saved before the non-artifact verdict existed stay degraded:
+        // their other reasons for degradation are unknown.
+        session.finalizationStatus = session.nonArtifactFinalizationStatus == "completed" && artifacts.isComplete
+            ? "completed" : "degraded"
+        Self.extend(&session, to: artifacts)
+        metadata.sessions[index] = session
+        metadata.durationSeconds = max(metadata.durationSeconds, artifacts.mediaEndSeconds ?? 0,
+                                       artifacts.captureEndSeconds ?? 0)
+        metadata.updatedAt = now
+        // A resumed meeting's own stop computes its status over every session.
+        if metadata.status == .completed || metadata.status == .degraded {
+            metadata.status = metadata.closedStatus(sourceProblems: sourceProblems)
+        }
+        return metadata
+    }
+
+    private func closedStatus(sourceProblems: [String]) -> MeetingStatus {
+        let allSessionsComplete = !sessions.isEmpty && sessions.allSatisfy {
             $0.finalizationStatus == "completed"
                 && ($0.artifactsFolder == nil || $0.artifactFinalization?.isComplete == true)
         }
-        metadata.status = allSessionsComplete && sourceProblems.isEmpty ? .completed : .degraded
-        return metadata
+        return allSessionsComplete && sourceProblems.isEmpty ? .completed : .degraded
+    }
+
+    /// Committed screenshots and observed capture stop extend a session's
+    /// media extent beyond its committed PCM.
+    private static func extend(_ session: inout MeetingSessionMetadata, to artifacts: MeetingArtifactFinalization?) {
+        guard let offset = session.timelineOffsetSeconds else { return }
+        if let mediaEnd = artifacts?.mediaEndSeconds {
+            session.durationSeconds = max(session.durationSeconds ?? 0, mediaEnd - offset)
+        }
+        if let captureEnd = artifacts?.captureEndSeconds {
+            session.durationSeconds = max(session.durationSeconds ?? 0, captureEnd - offset)
+        }
     }
 
     enum CodingKeys: String, CodingKey {
