@@ -134,6 +134,7 @@
 				OrphanedMeetingRecovery.swift,
 				RecordingArtifact.swift,
 				SessionArtifactStore.swift,
+				LateArtifactReconciliation.swift,
 				ScreenshotScheduler.swift,
 				SpeakerIdentifier.swift,
 				PendingAudioGate.swift,

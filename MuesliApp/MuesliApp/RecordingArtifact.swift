@@ -62,6 +62,7 @@ nonisolated final class RecordingDelegate: NSObject, SCRecordingOutputDelegate, 
             fileSize = size >= 0 ? Int64(size) : nil
             return true
         }
+        AudioLog.notice("recording.sdk-finished", ["duration": duration, "bytes": size, "accepted": changed])
         if changed { publishCompletion() }
     }
 
@@ -78,6 +79,7 @@ nonisolated final class RecordingDelegate: NSObject, SCRecordingOutputDelegate, 
             failure = error.localizedDescription
             return true
         }
+        AudioLog.notice("recording.sdk-failed", ["error": error.localizedDescription, "accepted": changed])
         if changed { publishCompletion() }
     }
 
@@ -121,8 +123,9 @@ nonisolated final class RecordingDelegate: NSObject, SCRecordingOutputDelegate, 
         }
         completion.markCompleted()
         callback?(snapshot())
-        // Released only after delivery, outside the lock.
-        withExtendedLifetime(owners) {}
+        // Never drop the last references on the framework's own callback
+        // stack: release them after delivery, from a later turn.
+        DispatchQueue.global(qos: .utility).async { withExtendedLifetime(owners) {} }
     }
 
     @concurrent func waitForCompletion(timeoutSeconds: Double) async -> RecordingArtifactWaitResult {

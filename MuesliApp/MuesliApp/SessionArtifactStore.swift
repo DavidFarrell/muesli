@@ -227,7 +227,11 @@ nonisolated final class SessionArtifactStore: @unchecked Sendable {
         requestFinish()
         switch await completion.wait(timeoutSeconds: timeoutSeconds) {
         case .completed: return .completed(status())
-        case .timedOut: return .timedOut(status())
+        case .timedOut:
+            let pending = status()
+            AudioLog.notice("artifacts.finish-deadline-expired", ["pending_videos": pending.pendingVideos,
+                "finished_videos": pending.finishedVideos, "seconds": timeoutSeconds])
+            return .timedOut(pending)
         case .cancelled: return .cancelled(status())
         }
     }
@@ -265,6 +269,7 @@ nonisolated final class SessionArtifactStore: @unchecked Sendable {
         if let duration = state.durationSeconds { event["duration_seconds"] = duration }
         if let size = state.fileSize { event["file_size"] = size }
         if let error = state.error { event["error"] = error }
+        let syncStarted = Date()
         do {
             if state.status == .finished {
                 // SDK completion finalizes the container; sync the resulting
@@ -276,6 +281,8 @@ nonisolated final class SessionArtifactStore: @unchecked Sendable {
             }
             try append(event)
         } catch { persistFailure(error.localizedDescription, kind: "video_persistence") }
+        AudioLog.notice("artifacts.video-recorded", ["status": state.status.rawValue, "bytes": state.fileSize ?? -1,
+            "sync_seconds": Date().timeIntervalSince(syncStarted), "after_stop": lock.withLock { closing }])
         lock.withLock {
             videos.removeValue(forKey: state.url)
             if state.status == .finished {

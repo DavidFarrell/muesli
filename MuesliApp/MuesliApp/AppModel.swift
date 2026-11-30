@@ -3009,7 +3009,10 @@ final class AppModel: ObservableObject {
             // Only after the stop-time save is admitted, so the late save is
             // always ordered behind the timed-out snapshot it replaces.
             if case .timedOut = artifactResult, let artifacts {
-                scheduleLateArtifactReconciliation(artifacts, folder: session.folderURL, access: access)
+                let folder = session.folderURL
+                LateArtifactReconciliation.schedule(artifacts, folder: folder, access: access) { [weak self] outcome in
+                    Task { @MainActor [weak self] in self?.publishLateArtifactSave(outcome, folder: folder) }
+                }
             }
             switch await operation.wait(timeoutSeconds: 5) {
             case .completed, .failed: break // Actual completion publishes the observed result.
@@ -3019,52 +3022,6 @@ final class AppModel: ObservableObject {
             }
         } catch {
             publishMeetingSave(.failure(.operationFailed(error.localizedDescription)), folder: session.folderURL, id: saveID)
-        }
-    }
-
-    /// A deadline never retires the artifact owner. When a timed-out owner
-    /// later closes, save that observed closure so a video that merely took
-    /// longer than the deadline does not leave the meeting degraded. The
-    /// save is admitted behind the stop-time save on the same folder queue.
-    private func scheduleLateArtifactReconciliation(_ store: SessionArtifactStore, folder: URL,
-                                                    access: MeetingFileAccess?) {
-        // The store releases its own Quit token just before it reports
-        // closure. This bridge spans that gap until the save is admitted.
-        guard let bridge = try? ShutdownWorkRegistry.shared.begin("Recording a late video completion") else { return }
-        store.observeClosed { [weak self] in
-            let result = SessionArtifactFinishResult.completed(store.status())
-            Task.detached { [weak self] in
-                defer { bridge.finish() }
-                // The folder queue keeps one pending intent; an edit can hold
-                // it briefly. Retry admission rather than drop the closure.
-                for attempt in 1...120 {
-                    do {
-                        _ = try TranscriptPersistenceStore.shared.startAfterCurrent(in: folder,
-                            onCompletion: { [weak self] outcome in
-                                Task { @MainActor [weak self] in self?.publishLateArtifactSave(outcome, folder: folder) }
-                            }) { context -> MeetingMetadata? in
-                            defer { withExtendedLifetime(access) {} }
-                            let prior = try context.readMetadata()
-                            let problems = OrphanedMeetingRecovery.finalizationSourceProblems(folderURL: context.folder, metadata: prior)
-                            guard let metadata = prior.reconcilingLateArtifactClosure(result, sourceProblems: problems) else { return nil }
-                            let encoder = JSONEncoder()
-                            encoder.dateEncodingStrategy = .iso8601
-                            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-                            try context.commit(files: ["meeting.json": encoder.encode(metadata)])
-                            return metadata
-                        }
-                        return
-                    } catch TranscriptPersistenceStore.Failure.busy where attempt < 120 {
-                        try? await Task.sleep(for: .seconds(1))
-                    } catch {
-                        let message = error.localizedDescription
-                        await MainActor.run { [weak self] in
-                            self?.publishLateArtifactSave(.failure(.operationFailed(message)), folder: folder)
-                        }
-                        return
-                    }
-                }
-            }
         }
     }
 

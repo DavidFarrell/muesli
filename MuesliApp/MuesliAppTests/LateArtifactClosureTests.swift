@@ -144,6 +144,9 @@ final class LateArtifactClosureTests: XCTestCase {
         XCTAssertEqual(delegate.retainedNativeOwnerCount, 2)
         delegate.recordingOutputDidFinishRecording(output!)
         XCTAssertEqual(delegate.retainedNativeOwnerCount, 0)
+        // Released off the SDK callback stack, on a later turn.
+        let deadline = Date().addingTimeInterval(2)
+        while weakOwner != nil && Date() < deadline { RunLoop.current.run(until: Date().addingTimeInterval(0.01)) }
         XCTAssertNil(weakOwner)
         // Owners offered after the terminal callback are not retained.
         delegate.retainUntilTerminal([NSObject()])
@@ -184,5 +187,112 @@ final class LateArtifactClosureTests: XCTestCase {
         XCTAssertEqual(late.status, .completed)
         XCTAssertEqual(late.sessions[0].artifactFinalization?.finishedVideos, 1)
         XCTAssertEqual(late.sessions[0].artifactFinalization?.deadlineOutcome, "timed_out")
+    }
+
+    // MARK: - App wiring on a real folder
+
+    nonisolated private final class Box<T>: @unchecked Sendable {
+        let lock = NSLock(); var value: T?
+        func set(_ v: T) { lock.withLock { value = v } }
+        func get() -> T? { lock.withLock { value } }
+    }
+
+    private struct Meeting {
+        let root: URL
+        let store: SessionArtifactStore
+        let delegate: RecordingDelegate
+        let output: SCRecordingOutput
+    }
+
+    /// A meeting folder whose stop-time save recorded a timed-out video, with
+    /// the original store and SDK owner still alive.
+    private func timedOutMeeting(registry: ShutdownWorkRegistry) async throws -> Meeting {
+        let root = URL(fileURLWithPath: "/private/tmp/muesli-late-closure-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let recorder = try LocalAudioRecorder(directory: root.appendingPathComponent("audio"), sessionID: source)
+        _ = recorder.record(source: .mic, ptsUs: 0, payload: Data(repeating: 0, count: 32_000))
+        let manifest = try await XCTUnwrapAsync(await recorder.finish(timeoutSeconds: 3))
+        let store = try SessionArtifactStore(meetingDirectory: root, sourceSessionID: source,
+            timeline: CaptureTimeline(epochMicroseconds: 1_000_000), timelineOffsetUs: 0, shutdown: registry)
+        let url = try XCTUnwrap(store.nextVideoURL())
+        try Data([1, 2, 3]).write(to: url)
+        let delegate = RecordingDelegate(url: url)
+        let configuration = SCRecordingOutputConfiguration(); configuration.outputURL = url
+        let output = SCRecordingOutput(configuration: configuration, delegate: delegate)
+        store.retainRecording(delegate)
+        delegate.recordingOutputDidStartRecording(output)
+        store.markCaptureStopped(atHostUs: CaptureTimeline.hostNowMicroseconds())
+        store.requestFinish()
+        let atDeadline = await store.finish(timeoutSeconds: 0.02)
+        guard case .timedOut = atDeadline else { throw XCTSkip("the SDK owner must still be pending") }
+        let saved = recording().finalized(segments: [], sourceManifest: manifest,
+                                          artifactResult: atDeadline, incomplete: false)
+        XCTAssertEqual(saved.status, .degraded)
+        let encoder = JSONEncoder(); encoder.dateEncodingStrategy = .iso8601
+        try encoder.encode(saved).write(to: root.appendingPathComponent("meeting.json"))
+        return Meeting(root: root, store: store, delegate: delegate, output: output)
+    }
+
+    private func savedMetadata(_ root: URL) throws -> MeetingMetadata {
+        let decoder = JSONDecoder(); decoder.dateDecodingStrategy = .iso8601
+        return try decoder.decode(MeetingMetadata.self, from: Data(contentsOf: root.appendingPathComponent("meeting.json")))
+    }
+
+    private func XCTUnwrapAsync<T>(_ value: T?) async throws -> T { try XCTUnwrap(value) }
+
+    func testScheduledLateClosureIsSavedToDiskAndHoldsQuitUntilSaved() async throws {
+        let registry = ShutdownWorkRegistry()
+        let meeting = try await timedOutMeeting(registry: registry)
+        let persistence = TranscriptPersistenceStore(shutdown: registry)
+        registry.beginQuit()
+        let outcome = Box<LateArtifactReconciliation.Outcome>()
+        let saved = expectation(description: "late save")
+        LateArtifactReconciliation.schedule(meeting.store, folder: meeting.root, access: nil,
+                                            persistence: persistence, shutdown: registry) { result in
+            // The persistence owner's token is still held while it reports.
+            XCTAssertFalse(registry.sealIfFinished())
+            outcome.set(result); saved.fulfill()
+        }
+        XCTAssertTrue(registry.snapshot().pending.contains("Recording a late video completion"))
+        XCTAssertFalse(registry.sealIfFinished(), "Quit must wait for the pending video and its late save")
+        meeting.delegate.recordingOutputDidFinishRecording(meeting.output)
+        await fulfillment(of: [saved], timeout: 5)
+        guard case .success(let metadata)? = outcome.get() else { return XCTFail("late save failed: \(String(describing: outcome.get()))") }
+        XCTAssertEqual(metadata?.status, .completed)
+        let disk = try savedMetadata(meeting.root)
+        XCTAssertEqual(disk.status, .completed)
+        XCTAssertEqual(disk.sessions[0].artifactFinalization?.deadlineOutcome, "timed_out")
+        XCTAssertEqual(disk.sessions[0].artifactFinalization?.finishedVideos, 1)
+        let ledger = try String(contentsOf: meeting.store.directory.appendingPathComponent("assets.jsonl"), encoding: .utf8)
+        XCTAssertTrue(ledger.split(separator: "\n").last?.contains("\"finished\"") == true)
+        let deadline = Date().addingTimeInterval(2)
+        while !registry.sealIfFinished() && Date() < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(registry.snapshot().pending.isEmpty, "\(registry.snapshot().pending)")
+    }
+
+    func testLateSaveRetriesWhileTheFolderQueueIsBusy() async throws {
+        let registry = ShutdownWorkRegistry()
+        let meeting = try await timedOutMeeting(registry: registry)
+        let persistence = TranscriptPersistenceStore(shutdown: registry)
+        // An edit owns the folder and a terminal intent fills its one pending slot.
+        let firstEntered = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
+        _ = try persistence.start(in: meeting.root) { _ in firstEntered.signal(); release.wait() }
+        XCTAssertEqual(firstEntered.wait(timeout: .now() + 2), .success)
+        _ = try persistence.startAfterCurrent(in: meeting.root) { _ in }
+        let outcome = Box<LateArtifactReconciliation.Outcome>()
+        let saved = expectation(description: "late save")
+        LateArtifactReconciliation.schedule(meeting.store, folder: meeting.root, access: nil, persistence: persistence,
+                                            shutdown: registry, retryInterval: .milliseconds(20)) { result in
+            outcome.set(result); saved.fulfill()
+        }
+        meeting.delegate.recordingOutputDidFinishRecording(meeting.output)
+        try await Task.sleep(for: .milliseconds(150))   // several busy admissions
+        XCTAssertNil(outcome.get())
+        release.signal()
+        await fulfillment(of: [saved], timeout: 5)
+        guard case .success(let metadata)? = outcome.get() else { return XCTFail("late save failed: \(String(describing: outcome.get()))") }
+        XCTAssertEqual(metadata?.status, .completed)
+        XCTAssertEqual(try savedMetadata(meeting.root).status, .completed)
     }
 }
