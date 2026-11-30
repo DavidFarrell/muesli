@@ -317,6 +317,34 @@ final class ArchiveSourceEligibilityTests: XCTestCase {
             rejected(root)
         }
     }
+    /// 30 Nov 2026 shape: Stop saved a timed-out video, then the original
+    /// owner finished it. Only the observed late closure, saved through the
+    /// app's reconciliation, makes the source eligible for automatic cleanup.
+    func testLateVideoClosureMakesTimedOutSourceEligibleOnlyAfterReconciliation() throws {
+        let root = try folder(), id = try fixture(root, artifacts: true)[0]
+        try change(root, "meeting.json") {
+            var sessions = $0["sessions"] as! [[String: Any]]
+            sessions[0]["finalization_status"] = "degraded"
+            sessions[0]["non_artifact_finalization_status"] = "completed"
+            sessions[0]["artifact_finalization"] = ["outcome": "timed_out", "source_session_id": id, "pending_videos": 1,
+                "finished_videos": 0, "committed_screenshots": 1, "media_end_seconds": 0.005,
+                "capture_end_seconds": 0.02, "closed": false]
+            $0["sessions"] = sessions; $0["status"] = "degraded"
+        }
+        rejected(root)
+        let decoder = JSONDecoder(); decoder.dateDecodingStrategy = .iso8601
+        let encoder = JSONEncoder(); encoder.dateEncodingStrategy = .iso8601; encoder.outputFormatting = [.sortedKeys]
+        let saved = try decoder.decode(MeetingMetadata.self, from: Data(contentsOf: root.appendingPathComponent("meeting.json")))
+        let closure = SessionArtifactStatus(sourceSessionID: id, pendingVideos: 0, finishedVideos: 1,
+            committedScreenshots: 1, error: nil, mediaEndSeconds: 0.005, captureEndSeconds: 0.02, closed: true)
+        let late = try XCTUnwrap(saved.reconcilingLateArtifactClosure(.completed(closure)))
+        XCTAssertEqual(late.status, .completed)
+        try write(root, "meeting.json", encoder.encode(late))
+        XCTAssertEqual(try inspect(root).sessions.map(\.sourceSessionID), [id])
+        // Without the late SDK event in the ledger, the reconciled claim is refused.
+        try ledger(root, id) { $0.removeLast() }
+        rejected(root)
+    }
     func testModernAttachmentHashAndSourceBoundWhileLegacyIsRetained() throws {
         let root = try folder(), source = try fixture(root)[0], id = UUID(), content = Data("synthetic note".utf8)
         let name = "attachment-\(id.uuidString).txt"

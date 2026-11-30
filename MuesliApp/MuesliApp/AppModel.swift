@@ -2794,7 +2794,10 @@ final class AppModel: ObservableObject {
         await micAudioForwarder.stop()
         await micAudioForwarder.endMeeting()
         let sourceResult = await sourceRecorder?.finish()
-        let artifactResult = await stoppingArtifacts?.finish(timeoutSeconds: 5)
+        // Request closure now, but collect it only after the backend drain:
+        // a long video's SDK finalisation then overlaps transcript
+        // finalisation instead of racing a fixed deadline on its own.
+        stoppingArtifacts?.requestFinish()
         sourceRecorder = nil
         sourceTimeline = nil
         micStartTime = nil
@@ -2879,7 +2882,7 @@ final class AppModel: ObservableObject {
                 timestampOffsetSnapshot: stoppingTimestampOffset,
                 writer: stoppingWriter,
                 sourceManifest: sourceResult,
-                artifactResult: artifactResult,
+                artifacts: stoppingArtifacts,
                 inferenceFailed: stoppingInferenceFailed,
                 access: stoppingAccess
             )
@@ -2899,7 +2902,7 @@ final class AppModel: ObservableObject {
         timestampOffsetSnapshot: Double,
         writer: FramedWriter? = nil,
         sourceManifest: LocalAudioRecorder.Manifest? = nil,
-        artifactResult: SessionArtifactFinishResult? = nil,
+        artifacts: SessionArtifactStore? = nil,
         inferenceFailed: Bool = false,
         access: MeetingFileAccess? = nil
     ) async {
@@ -2985,6 +2988,10 @@ final class AppModel: ObservableObject {
 
         let journalStatus = journalDrain?.status
         let incomplete = inferenceFailed || exitStatus != 0 || !journalComplete
+        // Closure was requested at Stop; the backend drain above has already
+        // given a long video its finalisation time. This bound is only the
+        // remaining wait before saving what has been observed so far.
+        let artifactResult = await artifacts?.finish(timeoutSeconds: 5)
         let saveID = meetingSavePublication.begin(folder: session.folderURL)
         do {
             let operation = try TranscriptPersistenceStore.shared.startAfterCurrent(in: session.folderURL,
@@ -2999,6 +3006,14 @@ final class AppModel: ObservableObject {
                     artifactResult: artifactResult, incomplete: incomplete,
                     acceptedSpeakerNames: acceptedSpeakerNames)
             }
+            // Only after the stop-time save is admitted, so the late save is
+            // always ordered behind the timed-out snapshot it replaces.
+            if case .timedOut = artifactResult, let artifacts {
+                let folder = session.folderURL
+                LateArtifactReconciliation.schedule(artifacts, folder: folder, access: access) { [weak self] outcome in
+                    Task { @MainActor [weak self] in self?.publishLateArtifactSave(outcome, folder: folder) }
+                }
+            }
             switch await operation.wait(timeoutSeconds: 5) {
             case .completed, .failed: break // Actual completion publishes the observed result.
             case .timedOut, .cancelled:
@@ -3007,6 +3022,19 @@ final class AppModel: ObservableObject {
             }
         } catch {
             publishMeetingSave(.failure(.operationFailed(error.localizedDescription)), folder: session.folderURL, id: saveID)
+        }
+    }
+
+    private func publishLateArtifactSave(_ result: Result<MeetingMetadata?, TranscriptPersistenceStore.Failure>, folder: URL) {
+        switch result {
+        case .success(let metadata):
+            AudioLog.event("artifacts.late-closure-saved", ["status": metadata?.status.rawValue ?? "unchanged"])
+            guard metadata != nil else { return }
+            meetingCatalog.invalidate()
+            loadMeetingHistory()
+        case .failure(let error):
+            AudioLog.error("artifacts.late-closure-save-failed", ["error": error.localizedDescription])
+            meetingSaveNotices[folder.path] = "The screen video finished after Stop, but saving that result failed: \(error.localizedDescription) The meeting stays marked degraded; its files are preserved."
         }
     }
 

@@ -37,6 +37,14 @@ nonisolated enum AudioLog {
         sink?(line)
     }
 
+    /// Persisted by the unified log (info is not), for rare lifecycle
+    /// evidence that must still be readable after the fact.
+    static func notice(_ key: String, _ fields: [String: Any] = [:]) {
+        let line = format(key, fields)
+        log.notice("\(line, privacy: .public)")
+        sink?(line)
+    }
+
     static func error(_ key: String, _ fields: [String: Any] = [:]) {
         let line = format(key, fields)
         log.error("\(line, privacy: .public)")
