@@ -8,6 +8,7 @@ final class AttachmentPreviewReaderTests: XCTestCase {
     nonisolated private final class Probe: @unchecked Sendable {
         private let lock = NSLock()
         let terminal = TaskCompletion(), terminalSignal = DispatchSemaphore(value: 0)
+        let pendingSignal = DispatchSemaphore(value: 0)
         var values: [AttachmentPreviewReader.Event] { lock.withLock { recorded } }
         private var recorded: [AttachmentPreviewReader.Event] = []
         func receive(_ event: AttachmentPreviewReader.Event) {
@@ -20,7 +21,9 @@ final class AttachmentPreviewReaderTests: XCTestCase {
         }
         // Initial/loading admission runs on the caller, actual result off UI.
         func record(_ event: AttachmentPreviewReader.Event) {
-            switch event { case .loading, .pending: lock.withLock { recorded.append(event) }
+            switch event {
+            case .loading: lock.withLock { recorded.append(event) }
+            case .pending: lock.withLock { recorded.append(event) }; pendingSignal.signal()
             default: receive(event) }
         }
     }
@@ -175,7 +178,9 @@ final class AttachmentPreviewReaderTests: XCTestCase {
         XCTAssertTrue(rejected)
         XCTAssertEqual(reader.snapshot().active, 8)
         XCTAssertEqual(reader.snapshot().requests, 9)
-        try await Task.sleep(for: .milliseconds(80))
+        // The deadline timer ticks every 50 ms on its own queue and can run late on a loaded
+        // CI runner, so wait for the event instead of sleeping a fixed time.
+        XCTAssertEqual(probes[0].pendingSignal.wait(timeout: .now() + 3), .success)
         XCTAssertTrue(probes[0].values.contains { if case .pending = $0 { return true }; return false })
         tokens[0]?.cancel()
         XCTAssertEqual(reader.snapshot().active, 8)
